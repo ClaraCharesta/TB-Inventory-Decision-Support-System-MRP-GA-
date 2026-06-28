@@ -1,193 +1,144 @@
-import streamlit as st
+import os
+import io
+import json
+import threading
+import socket
 import pandas as pd
 import numpy as np
-import plotly.express as px
 import pygad
+import streamlit as st
+import uvicorn
+from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
-# =========================
-# PAGE CONFIG + THEME
-# =========================
-st.set_page_config(page_title="MRP DSS GA System", layout="wide")
+# ==========================================
+# FASTAPI APP INITIALIZATION
+# ==========================================
+app = FastAPI(title="MRP GA-DSS Optimizer Backend")
 
-st.markdown("""
-<style>
-.stApp {
-    background: linear-gradient(to right, #fff0f5, #ffe4ec);
+# Enable CORS for development cross-port communication
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Global in-memory cache for uploaded dataset
+global_store = {
+    "df_raw": None,
+    "df_clean": None,
+    "inv": None
 }
-h1, h2, h3 {
-    color: #d63384;
-}
-</style>
-""", unsafe_allow_html=True)
 
-# =========================
-# HEADER + SYSTEM EXPLANATION
-# =========================
-st.title("📦 Inventory Decision Support System (MRP + GA)")
+# ==========================================
+# REST API ENDPOINTS
+# ==========================================
 
-st.markdown("""
-### 💡 Tentang Sistem Ini
-Sistem ini adalah **Decision Support System (DSS)** untuk optimasi persediaan barang menggunakan:
-
-- 📊 **MRP Logic (Material Requirement Planning)**
-- 🧠 **Inventory Analytics (Demand, Stock, Risk)**
-- 🧬 **Genetic Algorithm (GA) Optimization**
-
-👉 Tujuan utama:
-- Mengurangi stockout (kehabisan barang)
-- Menghindari overstock (kelebihan barang)
-- Mengoptimalkan alokasi stok per region
-
----
-
-### 📌 Fungsi Genetic Algorithm (GA)
-GA di sini digunakan untuk:
-- Mencari **alokasi stok optimal**
-- Meniru proses evolusi (selection, mutation, crossover)
-- Menghasilkan solusi terbaik berdasarkan fitness:
-  - ✔ Fill rate tinggi
-  - ✔ Stockout rendah
-  - ✔ Overstock minimal
-""")
-
-# =========================
-# FILE UPLOAD + REQUIREMENT
-# =========================
-st.subheader("📂 Upload Dataset")
-
-st.info("""
-### 📌 Format CSV WAJIB:
-Dataset harus memiliki kolom berikut:
-
-- Order Region
-- Order Item Quantity
-- Days for shipping (real)
-- Sales
-
-⚠ Jika kolom tidak sesuai, sistem tidak bisa dijalankan
-""")
-
-file = st.file_uploader("Upload CSV File", type=["csv"])
-
-if file:
-
-    df_raw = pd.read_csv(file, encoding="latin1")
-
-    # =========================
-    # BEFORE PREPROCESS (RAW DATA)
-    # =========================
-    st.subheader("📄 Raw Data (Before Preprocessing)")
-    st.dataframe(df_raw.head(10), use_container_width=True)
-
-    # =========================
-    # CLEANING
-    # =========================
-    df = df_raw[
-        [
+@app.post("/api/upload")
+async def upload_dataset(file: UploadFile = File(...)):
+    try:
+        contents = await file.read()
+        df_raw = pd.read_csv(io.BytesIO(contents), encoding="latin1")
+        
+        required_cols = [
             "Order Region",
             "Order Item Quantity",
             "Days for shipping (real)",
             "Sales"
         ]
-    ].dropna()
+        for col in required_cols:
+            if col not in df_raw.columns:
+                return {
+                    "status": "error",
+                    "message": f"Missing required column: '{col}'"
+                }
 
-    # =========================
-    # AFTER PREPROCESS
-    # =========================
-    st.subheader("🧼 Clean Data (After Preprocessing)")
-    st.dataframe(df.head(10), use_container_width=True)
+        raw_head = df_raw[required_cols].head(10).to_dict(orient="records")
+        df_clean = df_raw[required_cols].dropna()
 
-    # =========================
-    # AGGREGATION MODEL
-    # =========================
-    inv = df.groupby("Order Region").agg({
-        "Order Item Quantity": "sum",
-        "Days for shipping (real)": "mean",
-        "Sales": "sum"
-    }).reset_index()
+        inv = df_clean.groupby("Order Region").agg({
+            "Order Item Quantity": "sum",
+            "Days for shipping (real)": "mean",
+            "Sales": "sum"
+        }).reset_index()
 
-    inv.columns = ["Region", "Demand", "Lead_Time", "Revenue"]
+        inv.columns = ["Region", "Demand", "Lead_Time", "Revenue"]
 
-    inv["Safety_Stock"] = (inv["Demand"] * 0.2).astype(int)
-    inv["Current_Stock"] = (inv["Demand"] * 0.75).astype(int)
+        inv["Safety_Stock"] = (inv["Demand"] * 0.2).astype(int)
+        inv["Current_Stock"] = (inv["Demand"] * 0.75).astype(int)
+        inv["ROP"] = (
+            inv["Lead_Time"] * (inv["Demand"] / 30)
+            + inv["Safety_Stock"]
+        ).astype(int)
+        inv["Health_Score"] = (inv["Current_Stock"] / inv["Demand"] * 100).clip(0, 100)
+        inv["Risk_Level"] = np.where(
+            inv["Current_Stock"] < inv["ROP"],
+            "🔴 High Risk",
+            "🟢 Safe"
+        )
 
-    inv["ROP"] = (
-        inv["Lead_Time"] * (inv["Demand"] / 30)
-        + inv["Safety_Stock"]
-    ).astype(int)
+        global_store["df_raw"] = df_raw
+        global_store["df_clean"] = df_clean
+        global_store["inv"] = inv
 
-    inv["Health_Score"] = (inv["Current_Stock"] / inv["Demand"] * 100).clip(0, 100)
+        data_list = inv.to_dict(orient="records")
+        return {
+            "status": "success",
+            "message": "Dataset uploaded and processed successfully",
+            "data": data_list,
+            "raw_head": raw_head
+        }
 
-    inv["Risk_Level"] = np.where(
-        inv["Current_Stock"] < inv["ROP"],
-        "🔴 High Risk",
-        "🟢 Safe"
-    )
+    except Exception as e:
+        return {
+            "status": "error",
+            "message": f"Processing failed: {str(e)}"
+        }
 
-    # =========================
-    # KPI DASHBOARD (EXPANDED)
-    # =========================
-    st.subheader("📊 KPI Dashboard")
 
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Total Demand", f"{int(inv['Demand'].sum()):,}")
-    c2.metric("Avg Health Score", f"{inv['Health_Score'].mean():.1f}")
-    c3.metric("High Risk Region", int((inv['Risk_Level'] == '🔴 High Risk').sum()))
-    c4.metric("Total Revenue", f"{inv['Revenue'].sum():,.0f}")
+class OptimizeRequest(BaseModel):
+    generations: int
+    population: int
+    mutationPercent: int
+    weight_fill: float
+    weight_stockout: float
+    weight_overstock: float
 
-    c5, c6, c7, c8 = st.columns(4)
-    c5.metric("Avg Lead Time", f"{inv['Lead_Time'].mean():.2f}")
-    c6.metric("Total Safety Stock", int(inv['Safety_Stock'].sum()))
-    c7.metric("Total Current Stock", int(inv['Current_Stock'].sum()))
-    c8.metric("Stock Coverage (%)", f"{(inv['Current_Stock'].sum()/inv['Demand'].sum()*100):.2f}")
 
-    st.markdown("---")
+@app.post("/api/optimize")
+async def run_optimization(req: OptimizeRequest):
+    inv = global_store["inv"]
+    if inv is None:
+        raise HTTPException(
+            status_code=400,
+            detail="No dataset uploaded yet. Upload a CSV file before running GA optimization."
+        )
 
-    # =========================
-    # VISUALIZATION
-    # =========================
-    col1, col2 = st.columns(2)
+    try:
+        demand = inv["Demand"].values
 
-    with col1:
-        fig = px.bar(inv, x="Region", y="Health_Score", color="Risk_Level")
-        st.plotly_chart(fig, use_container_width=True)
-
-    with col2:
-        st.bar_chart(inv.set_index("Region")[["Current_Stock", "Demand"]])
-
-    # =========================
-    # GA SECTION
-    # =========================
-    st.subheader("🧬 Genetic Algorithm Optimization Engine")
-
-    demand = inv["Demand"].values
-
-    gen = st.slider("Generations", 50, 300, 120)
-    pop = st.slider("Population", 20, 150, 60)
-    mut = st.slider("Mutation %", 1, 30, 10)
-
-    if st.button("🚀 RUN OPTIMIZATION"):
-
-        # =========================
-        # FITNESS FUNCTION FIXED
-        # =========================
         def fitness_func(ga_instance, solution, solution_idx):
-
             solution = np.array(solution)
-
             fill = np.sum(np.minimum(solution, demand)) / np.sum(demand)
             stockout = np.sum(np.maximum(demand - solution, 0)) / np.sum(demand)
             over = np.sum(np.maximum(solution - demand, 0)) / np.sum(demand)
-
-            return 0.6 * fill - 0.3 * stockout - 0.1 * over
+            return (
+                req.weight_fill * fill 
+                - req.weight_stockout * stockout 
+                - req.weight_overstock * over
+            )
 
         ga = pygad.GA(
-            num_generations=gen,
-            sol_per_pop=pop,
+            num_generations=req.generations,
+            sol_per_pop=req.population,
             num_genes=len(demand),
-            num_parents_mating=10,
+            num_parents_mating=min(10, req.population // 2),
             fitness_func=fitness_func,
-            mutation_percent_genes=mut,
+            mutation_percent_genes=req.mutationPercent,
             gene_space={"low": 0, "high": int(demand.max() * 1.3)}
         )
 
@@ -196,48 +147,98 @@ if file:
         solution, fitness, _ = ga.best_solution()
         solution = np.array(solution)
 
-        # =========================
-        # GA KPI
-        # =========================
         fill = np.sum(np.minimum(solution, demand)) / np.sum(demand)
         stockout = np.sum(np.maximum(demand - solution, 0)) / np.sum(demand)
+        gap = solution.astype(int) - inv["Current_Stock"].values
 
-        st.subheader("📌 GA Optimization Results")
+        return {
+            "status": "success",
+            "results": {
+                "fitness": float(fitness),
+                "fill": float(fill),
+                "stockout": float(stockout),
+                "optimal_allocation": solution.astype(int).tolist(),
+                "gap": gap.tolist()
+            }
+        }
 
-        c1, c2, c3 = st.columns(3)
-        c1.metric("Fitness Score", f"{fitness:.4f}")
-        c2.metric("Fill Rate", f"{fill*100:.2f}%")
-        c3.metric("Stockout Risk", f"{stockout*100:.2f}%")
+    except Exception as e:
+        return {
+            "status": "error",
+            "message": f"GA Execution failed: {str(e)}"
+        }
 
-        # =========================
-        # RESULT TABLE
-        # =========================
-        inv["Optimal Allocation"] = solution.astype(int)
-        inv["Gap"] = inv["Optimal Allocation"] - inv["Current_Stock"]
+# ==========================================
+# SERVING STATIC FRONTEND
+# ==========================================
+dist_path = "frontend/dist"
+if os.path.exists(dist_path):
+    app.mount("/", StaticFiles(directory=dist_path, html=True), name="static")
 
-        def action(x):
-            if x > 0:
-                return "🔴 NEED ADD STOCK"
-            elif x < 0:
-                return "🟡 REDUCE STOCK"
-            return "🟢 STABLE"
+# ==========================================
+# STREAMLIT BACKGROUND PROCESS MANAGEMENT
+# ==========================================
 
-        inv["Action"] = inv["Gap"].apply(action)
+# Port check helper
+def is_port_free(port):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        return s.connect_ex(('127.0.0.1', port)) != 0
 
-        st.subheader("🎯 Recommendation Engine Output")
-        st.dataframe(inv, use_container_width=True)
+# Start FastAPI server inside thread
+def run_fastapi_server():
+    uvicorn.run(app, host="127.0.0.1", port=8000, log_level="warning")
 
-        # =========================
-        # COMPARISON CHART
-        # =========================
-        fig2 = px.bar(
-            inv,
-            x="Region",
-            y=["Current_Stock", "Optimal Allocation"],
-            barmode="group"
-        )
+# Boot FastAPI server thread if not already running on port 8000
+if is_port_free(8000):
+    api_thread = threading.Thread(target=run_fastapi_server, daemon=True)
+    api_thread.start()
 
-        st.plotly_chart(fig2, use_container_width=True)
+# ==========================================
+# STREAMLIT PAGE SETUP
+# ==========================================
+st.set_page_config(page_title="MRP GA-DSS Optimization System", layout="wide")
 
-else:
-    st.warning("Silakan upload file CSV terlebih dahulu untuk menjalankan sistem")
+# Hide default Streamlit styles
+st.markdown("""
+<style>
+    #MainMenu {visibility: hidden;}
+    footer {visibility: hidden;}
+    header {visibility: hidden;}
+    [data-testid="stHeader"] {display: none;}
+    
+    /* Remove padding/margins from all Streamlit wrapper layers */
+    .stApp {
+        padding: 0px !important;
+        margin: 0px !important;
+        height: 100vh !important;
+        width: 100vw !important;
+    }
+    [data-testid="stAppViewBlockContainer"], [data-testid="stMainBlockContainer"], .block-container {
+        padding: 0px !important;
+        margin: 0px !important;
+        max-width: 100% !important;
+        width: 100% !important;
+        height: 100% !important;
+    }
+    div[data-testid="stVerticalBlock"] > div {
+        padding: 0px !important;
+        margin: 0px !important;
+    }
+    
+    /* Overlay iframe on top of everything at 100vw/100vh */
+    iframe {
+        position: fixed !important;
+        top: 0 !important;
+        left: 0 !important;
+        width: 100vw !important;
+        height: 100vh !important;
+        border: none !important;
+        margin: 0px !important;
+        padding: 0px !important;
+        z-index: 999999 !important;
+    }
+</style>
+""", unsafe_allow_html=True)
+
+# Embed compiled React SPA served from FastAPI port 8000
+st.components.v1.iframe("http://127.0.0.1:8000", height=1000)
