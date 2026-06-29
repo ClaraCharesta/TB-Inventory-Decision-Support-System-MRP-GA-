@@ -147,6 +147,11 @@ export default function App() {
   const [tablePage, setTablePage] = useState(1);
   const itemsPerPage = 8;
 
+  // Reset page to 1 when search query changes
+  useEffect(() => {
+    setTablePage(1);
+  }, [searchQuery]);
+
   // Load state if CSV already cached (Mock / API fallback)
   useEffect(() => {
     // In production this fetches current state
@@ -318,15 +323,15 @@ export default function App() {
   
   // Calculations summary
   const summaryMetrics = () => {
-    if (!inventoryData) return { demand: 0, health: 0, highRisk: 0, revenue: 0, lead: 0, safety: 0, stock: 0, coverage: 0 };
-    const demand = inventoryData.reduce((sum, r) => sum + r.Demand, 0);
-    const health = inventoryData.reduce((sum, r) => sum + r.Health_Score, 0) / inventoryData.length;
-    const highRisk = inventoryData.filter(r => r.Current_Stock < r.ROP).length;
-    const revenue = inventoryData.reduce((sum, r) => sum + r.Revenue, 0);
-    const lead = inventoryData.reduce((sum, r) => sum + r.Lead_Time, 0) / inventoryData.length;
-    const safety = inventoryData.reduce((sum, r) => sum + r.Safety_Stock, 0);
-    const stock = inventoryData.reduce((sum, r) => sum + r.Current_Stock, 0);
-    const coverage = (stock / demand) * 100;
+    if (!filteredInventory || filteredInventory.length === 0) return { demand: 0, health: 0, highRisk: 0, revenue: 0, lead: 0, safety: 0, stock: 0, coverage: 0 };
+    const demand = filteredInventory.reduce((sum, r) => sum + r.Demand, 0);
+    const health = filteredInventory.reduce((sum, r) => sum + r.Health_Score, 0) / filteredInventory.length;
+    const highRisk = filteredInventory.filter(r => r.Current_Stock < r.ROP).length;
+    const revenue = filteredInventory.reduce((sum, r) => sum + r.Revenue, 0);
+    const lead = filteredInventory.reduce((sum, r) => sum + r.Lead_Time, 0) / filteredInventory.length;
+    const safety = filteredInventory.reduce((sum, r) => sum + r.Safety_Stock, 0);
+    const stock = filteredInventory.reduce((sum, r) => sum + r.Current_Stock, 0);
+    const coverage = demand > 0 ? (stock / demand) * 100 : 0;
     return { demand, health, highRisk, revenue, lead, safety, stock, coverage };
   };
   
@@ -334,10 +339,10 @@ export default function App() {
 
   // APEX CHARTS CONFIGURATIONS
   const chartStockVsDemand = () => {
-    if (!inventoryData) return { options: {}, series: [] };
-    const regions = inventoryData.map(r => r.Region);
-    const current = inventoryData.map(r => r.Current_Stock);
-    const demand = inventoryData.map(r => r.Demand);
+    const dataSource = filteredInventory || [];
+    const regions = dataSource.map(r => r.Region);
+    const current = dataSource.map(r => r.Current_Stock);
+    const demand = dataSource.map(r => r.Demand);
 
     return {
       series: [
@@ -359,9 +364,9 @@ export default function App() {
   };
 
   const chartRegionHealth = () => {
-    if (!inventoryData) return { options: {}, series: [] };
-    const regions = inventoryData.map(r => r.Region);
-    const health = inventoryData.map(r => Math.round(r.Health_Score));
+    const dataSource = filteredInventory || [];
+    const regions = dataSource.map(r => r.Region);
+    const health = dataSource.map(r => Math.round(r.Health_Score));
 
     return {
       series: [{ name: 'Inventory Health %', data: health }],
@@ -378,9 +383,9 @@ export default function App() {
   };
 
   const chartDemandTrend = () => {
-    if (!inventoryData) return { options: {}, series: [] };
-    const regions = inventoryData.map(r => r.Region);
-    const demand = inventoryData.map(r => r.Demand);
+    const dataSource = filteredInventory || [];
+    const regions = dataSource.map(r => r.Region);
+    const demand = dataSource.map(r => r.Demand);
 
     return {
       series: [{ name: 'Regional Demand', data: demand }],
@@ -401,10 +406,14 @@ export default function App() {
   };
 
   const chartGAComparison = () => {
-    if (!gaResults || !inventoryData) return { options: {}, series: [] };
-    const regions = inventoryData.map(r => r.Region);
-    const current = inventoryData.map(r => r.Current_Stock);
-    const optimal = gaResults.optimal_allocation;
+    const dataSource = filteredInventory || [];
+    const regions = dataSource.map(r => r.Region);
+    const current = dataSource.map(r => r.Current_Stock);
+    const optimal = dataSource.map(r => {
+      if (!gaResults || !inventoryData) return 0;
+      const originalIdx = inventoryData.findIndex(item => item.Region === r.Region);
+      return originalIdx !== -1 ? gaResults.optimal_allocation[originalIdx] : 0;
+    });
 
     return {
       series: [
@@ -733,6 +742,7 @@ export default function App() {
                   <div className="bg-card border border-borderColor rounded-3xl p-6 shadow-soft">
                     <h3 className="text-sm font-bold text-secondary mb-4 uppercase tracking-wider">Stock vs Demand By Region</h3>
                     <Chart 
+                      key={`stock-demand-${searchQuery}`}
                       options={chartStockVsDemand().options} 
                       series={chartStockVsDemand().series} 
                       type="bar" 
@@ -743,6 +753,7 @@ export default function App() {
                   <div className="bg-card border border-borderColor rounded-3xl p-6 shadow-soft">
                     <h3 className="text-sm font-bold text-secondary mb-4 uppercase tracking-wider">Inventory Health Score By Region (%)</h3>
                     <Chart 
+                      key={`region-health-${searchQuery}`}
                       options={chartRegionHealth().options} 
                       series={chartRegionHealth().series} 
                       type="bar" 
@@ -871,6 +882,7 @@ export default function App() {
                     <div className="bg-card border border-borderColor rounded-3xl p-6 shadow-soft lg:col-span-2">
                       <h3 className="text-sm font-bold text-secondary mb-4 uppercase tracking-wider">Demand Forecasting Trends</h3>
                       <Chart 
+                        key={`demand-trend-${searchQuery}`}
                         options={chartDemandTrend().options} 
                         series={chartDemandTrend().series} 
                         type="area" 
@@ -904,6 +916,7 @@ export default function App() {
                     <div className="bg-card border border-borderColor rounded-3xl p-6 shadow-soft">
                       <h3 className="text-sm font-bold text-secondary mb-4 uppercase tracking-wider">Region Inventory Health Score</h3>
                       <Chart 
+                        key={`region-health-analytics-${searchQuery}`}
                         options={chartRegionHealth().options} 
                         series={chartRegionHealth().series} 
                         type="bar" 
@@ -914,6 +927,7 @@ export default function App() {
                     <div className="bg-card border border-borderColor rounded-3xl p-6 shadow-soft">
                       <h3 className="text-sm font-bold text-secondary mb-4 uppercase tracking-wider">Current Stock vs Demand</h3>
                       <Chart 
+                        key={`stock-demand-analytics-${searchQuery}`}
                         options={chartStockVsDemand().options} 
                         series={chartStockVsDemand().series} 
                         type="bar" 
@@ -1057,13 +1071,16 @@ export default function App() {
                       <div className="flex justify-between items-center mb-4">
                         <h3 className="font-bold text-secondary text-base">🎯 Recommendation Engine Outputs</h3>
                         <button 
-                          onClick={() => exportToCSV(inventoryData.map((row, idx) => ({
-                            Region: row.Region,
-                            Current_Stock: row.Current_Stock,
-                            Optimal_Allocation: gaResults.optimal_allocation[idx],
-                            Gap: gaResults.gap[idx],
-                            Action: gaResults.gap[idx] > 0 ? "NEED ADD STOCK" : gaResults.gap[idx] < 0 ? "REDUCE STOCK" : "STABLE"
-                          })), 'optimization_recommendations.csv')}
+                          onClick={() => exportToCSV(inventoryData
+                            .map((row, idx) => ({ row, idx }))
+                            .filter(item => item.row.Region.toLowerCase().includes(searchQuery.toLowerCase()))
+                            .map(({ row, idx }) => ({
+                              Region: row.Region,
+                              Current_Stock: row.Current_Stock,
+                              Optimal_Allocation: gaResults.optimal_allocation[idx],
+                              Gap: gaResults.gap[idx],
+                              Action: gaResults.gap[idx] > 0 ? "NEED ADD STOCK" : gaResults.gap[idx] < 0 ? "REDUCE STOCK" : "STABLE"
+                            })), 'optimization_recommendations.csv')}
                           className="bg-card hover:bg-background border border-borderColor px-3 py-1.5 rounded-lg text-xs font-bold text-textMuted hover:text-textMain flex items-center gap-1.5 transition-colors"
                         >
                           <Download size={12} /> Export CSV
@@ -1082,32 +1099,35 @@ export default function App() {
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-borderColor font-semibold">
-                            {inventoryData.map((row, idx) => {
-                              const optimal = gaResults.optimal_allocation[idx];
-                              const gap = gaResults.gap[idx];
-                              let badgeClass = "bg-success/10 text-success";
-                              let label = "STABLE";
-                              if (gap > 0) {
-                                badgeClass = "bg-danger/10 text-danger";
-                                label = "NEED ADD STOCK";
-                              } else if (gap < 0) {
-                                badgeClass = "bg-warning/10 text-warning";
-                                label = "REDUCE STOCK";
-                              }
-                              return (
-                                <tr key={idx} className="hover:bg-background/50 transition-colors">
-                                  <td className="px-4 py-3.5 text-secondary">{row.Region}</td>
-                                  <td className="px-4 py-3 text-textMuted">{row.Current_Stock.toLocaleString()}</td>
-                                  <td className="px-4 py-3 text-secondary">{optimal.toLocaleString()}</td>
-                                  <td className="px-4 py-3 text-textMuted">{(gap > 0 ? `+${gap}` : gap).toLocaleString()}</td>
-                                  <td className="px-4 py-3">
-                                    <span className={`px-2.5 py-1 rounded-md text-[10px] font-extrabold tracking-wide inline-block ${badgeClass}`}>
-                                      {label}
-                                    </span>
-                                  </td>
-                                </tr>
-                              );
-                            })}
+                            {inventoryData
+                              .map((row, idx) => ({ row, idx }))
+                              .filter(item => item.row.Region.toLowerCase().includes(searchQuery.toLowerCase()))
+                              .map(({ row, idx }) => {
+                                const optimal = gaResults.optimal_allocation[idx];
+                                const gap = gaResults.gap[idx];
+                                let badgeClass = "bg-success/10 text-success";
+                                let label = "STABLE";
+                                if (gap > 0) {
+                                  badgeClass = "bg-danger/10 text-danger";
+                                  label = "NEED ADD STOCK";
+                                } else if (gap < 0) {
+                                  badgeClass = "bg-warning/10 text-warning";
+                                  label = "REDUCE STOCK";
+                                }
+                                return (
+                                  <tr key={idx} className="hover:bg-background/50 transition-colors">
+                                    <td className="px-4 py-3.5 text-secondary">{row.Region}</td>
+                                    <td className="px-4 py-3 text-textMuted">{row.Current_Stock.toLocaleString()}</td>
+                                    <td className="px-4 py-3 text-secondary">{optimal.toLocaleString()}</td>
+                                    <td className="px-4 py-3 text-textMuted">{(gap > 0 ? `+${gap}` : gap).toLocaleString()}</td>
+                                    <td className="px-4 py-3">
+                                      <span className={`px-2.5 py-1 rounded-md text-[10px] font-extrabold tracking-wide inline-block ${badgeClass}`}>
+                                        {label}
+                                      </span>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
                           </tbody>
                         </table>
                       </div>
@@ -1117,6 +1137,7 @@ export default function App() {
                     <div className="bg-card border border-borderColor rounded-3xl p-6 shadow-soft lg:col-span-2">
                       <h3 className="text-sm font-bold text-secondary mb-4 uppercase tracking-wider">Current Stock vs Optimal Allocation</h3>
                       <Chart 
+                        key={`ga-comparison-${searchQuery}`}
                         options={chartGAComparison().options} 
                         series={chartGAComparison().series} 
                         type="bar" 
@@ -1158,7 +1179,7 @@ export default function App() {
                   {inventoryData && (
                     <div className="flex gap-2">
                       <button 
-                        onClick={() => exportToCSV(inventoryData, 'inventory_aggregated_report.csv')} 
+                        onClick={() => exportToCSV(filteredInventory, 'inventory_aggregated_report.csv')} 
                         className="bg-primary hover:bg-primary/95 text-white font-bold text-xs px-4 py-2.5 rounded-xl shadow-glow transition-all flex items-center gap-2"
                       >
                         <Download size={14} /> Export Excel (CSV)
